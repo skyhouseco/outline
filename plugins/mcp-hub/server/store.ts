@@ -2,6 +2,7 @@ import { QueryTypes } from "sequelize";
 import { AuthenticationType } from "@shared/types";
 import { createContext } from "@server/context";
 import { ApiKey, User } from "@server/models";
+import Logger from "@server/logging/Logger";
 import { sequelize } from "@server/storage/database";
 import type { McpToolCall } from "@server/utils/PluginManager";
 
@@ -85,6 +86,48 @@ export async function recordCall(call: McpToolCall) {
   );
 }
 
+/** At most one write per person per this long, per process. */
+export const ConnectorSeenEveryMs = 60_000;
+
+const connectorSeenAt = new Map<string, number>();
+
+/**
+ * Records that a person signed in to the MCP with a Microsoft token, so the
+ * hub lists them before they call a tool. Skipped for a blocked person, and at
+ * most once a minute per person. Never throws: a failed write is logged and
+ * tried again at the next sign-in.
+ *
+ * @param email the person's email, lower-cased.
+ * @param now the time in milliseconds, for tests.
+ */
+export async function noteConnectorSeen(email: string, now = Date.now()) {
+  const last = connectorSeenAt.get(email);
+  if (last !== undefined && now - last < ConnectorSeenEveryMs) {
+    return;
+  }
+  connectorSeenAt.set(email, now);
+  try {
+    if (await isBlocked(email)) {
+      return;
+    }
+    await sequelize.query(
+      `INSERT INTO mcp_connector_seen (email, "lastSeenAt") VALUES ($email, now())
+       ON CONFLICT (email) DO UPDATE SET "lastSeenAt" = excluded."lastSeenAt"`,
+      { bind: { email }, type: QueryTypes.INSERT }
+    );
+  } catch (err) {
+    connectorSeenAt.delete(email);
+    Logger.warn("MCP hub: could not record a connector sign-in", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/** Tests only: forgets the once-a-minute limit. */
+export function resetConnectorSeenForTesting() {
+  connectorSeenAt.clear();
+}
+
 /**
  * Daily totals per person, tool and connection type, for whole UTC days.
  *
@@ -143,16 +186,19 @@ export async function keyConnections(): Promise<KeyConnection[]> {
 }
 
 /**
- * People who called a tool with a connector token, with their last call.
- * Tokens are listed nowhere else, blocking the person is the cutoff.
+ * People who signed in or called a tool with a connector token, with the
+ * later of their last sign-in and their last call. Tokens are listed nowhere
+ * else, blocking the person is the cutoff.
  *
  * @returns one row per person.
  */
 export async function claudeConnections(): Promise<ClaudeConnection[]> {
   const rows = await sequelize.query<{ email: string; last_seen_at: Date }>(
-    `SELECT email, MAX("createdAt") AS last_seen_at
-       FROM mcp_tool_calls
-      WHERE via = 'claude'
+    `SELECT email, MAX(at) AS last_seen_at FROM (
+         SELECT email, "lastSeenAt" AS at FROM mcp_connector_seen
+         UNION ALL
+         SELECT email, "createdAt" FROM mcp_tool_calls WHERE via = 'claude'
+       ) seen
       GROUP BY email
       ORDER BY 2 DESC`,
     { type: QueryTypes.SELECT }

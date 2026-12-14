@@ -18,6 +18,7 @@ import {
   isMicrosoftToken,
   verifyEntraToken,
 } from "./entraToken";
+import { noteConnectorSeen } from "./store";
 
 /**
  * Signs a request to /mcp in with the person's own Microsoft Entra access
@@ -84,6 +85,10 @@ export async function authenticateEntraToken(
         "Your wiki account is suspended. Ask a wiki admin to restore it, then try again.",
     };
   }
+
+  // So the hub lists the person once they connect, before any tool call.
+  // Not awaited: a slow or failed write never holds up the sign-in.
+  void noteConnectorSeen(email);
 
   // The token grants the whole MCP server, the user's own role and document
   // permissions decide what they can do with it.

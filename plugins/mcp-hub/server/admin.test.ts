@@ -1,4 +1,5 @@
 import { faker } from "@faker-js/faker";
+import { QueryTypes } from "sequelize";
 import { ApiKey } from "@server/models";
 import { buildApiKey } from "@server/test/factories";
 import {
@@ -7,6 +8,7 @@ import {
   mcpHeaders,
   mcpRequest,
 } from "@server/test/McpHelper";
+import { sequelize } from "@server/storage/database";
 import { getTestServer } from "@server/test/support";
 import { usageRangeProblem } from "./admin";
 import env from "./env";
@@ -174,6 +176,28 @@ describe("/admin/mcp", () => {
   });
 
   describe("connections", () => {
+    it("should list a connector user who signed in but has not called a tool, with the later time", async () => {
+      const { user } = await buildOAuthUser();
+      const email = user.email!.toLowerCase();
+      await sequelize.query(
+        `INSERT INTO mcp_connector_seen (email, "lastSeenAt") VALUES ($email, '2001-03-12T08:00:00Z')`,
+        { bind: { email }, type: QueryTypes.INSERT }
+      );
+
+      const res = await hub("get", "/connections");
+      const body = await res.json();
+
+      expect(body.connections).toEqual(
+        expect.arrayContaining([
+          {
+            via: "claude",
+            email,
+            last_seen_at: "2001-03-12T08:00:00.000Z",
+          },
+        ])
+      );
+    });
+
     it("should list keys and connector users", async () => {
       const { user, accessToken } = await buildOAuthUser();
       const key = await buildApiKey({ userId: user.id });
