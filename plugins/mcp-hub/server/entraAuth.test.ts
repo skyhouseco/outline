@@ -31,6 +31,7 @@ import RateLimiter from "@server/utils/RateLimiter";
 import { Scope } from "@shared/types";
 import env from "./env";
 import { entraIssuer, entraKeysUrl } from "./entraToken";
+import { resetConnectorSeenForTesting } from "./store";
 
 const server = getTestServer();
 const tenantId = "aa08167d-feb6-4390-9e0a-d8744267dcb4";
@@ -138,7 +139,30 @@ async function waitForCalls(userId: string) {
   return [];
 }
 
+/**
+ * Waits for a person's connector sign-in row, written without holding up the
+ * sign-in.
+ *
+ * @param email the person's email, lower-cased.
+ * @param attempts how many times to look.
+ * @returns the rows.
+ */
+async function waitForSeen(email: string, attempts = 50) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const rows = await sequelize.query<{ email: string }>(
+      `SELECT email FROM mcp_connector_seen WHERE email = $email`,
+      { bind: { email }, type: QueryTypes.SELECT }
+    );
+    if (rows.length) {
+      return rows;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return [];
+}
+
 beforeEach(() => {
+  resetConnectorSeenForTesting();
   env.AUTH_ENTRA_TENANT_ID = tenantId;
   env.AUTH_ENTRA_CLIENT_ID = clientId;
   msw.use(
@@ -186,6 +210,30 @@ describe("POST /mcp/ with a Microsoft access token", () => {
     expect(await waitForCalls(user.id)).toEqual([
       { email: user.email, tool: "list_users", via: "claude" },
     ]);
+  });
+
+  it("should record the person for the MCP hub when they sign in, before any tool call", async () => {
+    const { user, host } = await buildEntraUser();
+    const res = await mcp(host, entraToken(user.email!.toUpperCase()));
+
+    expect(res.status).toEqual(200);
+    expect(await waitForSeen(user.email!.toLowerCase())).toEqual([
+      { email: user.email!.toLowerCase() },
+    ]);
+    expect(await waitForCalls(user.id)).toEqual([]);
+  });
+
+  it("should not record a blocked person's sign-in", async () => {
+    const { user, host } = await buildEntraUser();
+    const email = user.email!.toLowerCase();
+    await sequelize.query(
+      `INSERT INTO mcp_blocked_emails (email, "createdAt") VALUES ($email, now())`,
+      { bind: { email }, type: QueryTypes.INSERT }
+    );
+    const res = await mcp(host, entraToken(email));
+
+    expect(res.status).toEqual(403);
+    expect(await waitForSeen(email, 10)).toEqual([]);
   });
 
   it("should refuse a person without a wiki account with a 403", async () => {
